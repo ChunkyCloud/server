@@ -74,7 +74,8 @@ export class NodesController {
   @ExpectRenderNode()
   async getNextTask(
     @CurrentRenderNode() renderNode: RenderNode,
-    @Query() { memoryLimit, prioritizeOwner }: TaskPollQueryDto,
+    @Query(new ValidationPipe({ transform: true }))
+    { memoryLimit, prioritizeOwner }: TaskPollQueryDto,
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {

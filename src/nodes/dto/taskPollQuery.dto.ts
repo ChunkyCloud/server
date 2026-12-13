@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsInt, Max, Min } from 'class-validator';
 
 export class TaskPollQueryDto {
@@ -22,7 +22,11 @@ export class TaskPollQueryDto {
     type: 'boolean',
     default: true,
   })
-  @Type(() => Boolean)
+  @Transform(
+    ({ value }: { value: unknown }) =>
+      value === 'true' ? true : value === 'false' ? false : value,
+    { toClassOnly: true },
+  )
   @IsBoolean()
   prioritizeOwner: boolean = true;
 }
