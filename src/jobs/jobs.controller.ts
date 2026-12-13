@@ -495,7 +495,7 @@ export class JobsController {
       job.hasEmitterGrid = hasEmitterGrid;
       await this.jobs.update({ id: job.id }, { hasEmitterGrid });
     }
-    if (!(await exists(JobAssetType.Scene))) {
+    if (!(await exists(JobAssetType.Octree))) {
       throw new ConflictException('Missing octree file');
     }
     if (job.hasEmitterGrid) {
