@@ -116,10 +116,12 @@ export class NodesController {
                   ]),
                 ),
               ) as Record<JobAssetType, { filename: string; url: string }>),
-              resourcePacks: task.job.resourcePacks.map((resourcePack) => ({
-                id: resourcePack.resourcePack.id,
-                url: resourcePack.resourcePack.url!,
-              })),
+              resourcePacks: task.job.resourcePacks
+                .toSorted((a, b) => a.orderIndex - b.orderIndex)
+                .map((resourcePack) => ({
+                  id: resourcePack.resourcePack.id,
+                  url: resourcePack.resourcePack.url!,
+                })),
             },
           } satisfies NextTaskResponse);
         }
