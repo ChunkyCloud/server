@@ -10,6 +10,7 @@ import {
   Query,
   Req,
   Res,
+  ValidationPipe,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -31,6 +32,7 @@ import { TaskPollQueryDto } from './dto/taskPollQuery.dto';
 import { RenderNode } from './entities/renderNode.entity';
 import { NodesService } from './nodes.service';
 import { SchedulerService } from './scheduler.service';
+import { pollForTask } from './pollForTask';
 import { StorageService } from '../storage/storage.service';
 
 @Controller('/nodes')
@@ -79,94 +81,59 @@ export class NodesController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    let resolved = false;
-
-    const tryGetTask = async () => {
-      try {
+    await pollForTask({
+      req,
+      res,
+      bus: this.jobsBus,
+      accepts: (event) =>
+        event instanceof JobStartedEvent ||
+        event instanceof RenderTasksAvailableEvent,
+      getTask: async () => {
         const task = await this.schedulerService.getNextRenderTask(renderNode, {
           availableRam: memoryLimit,
-          prioritizeOwner: prioritizeOwner,
+          prioritizeOwner,
         });
-        if (task) {
-          resolved = true;
-          res.status(HttpStatus.OK).json({
-            id: task.id,
-            job: {
-              id: task.job.id,
-              width: task.job.width,
-              height: task.job.height,
-              skyMode: task.job.skyMode,
-            },
-            spp: task.spp,
-            tile: {
-              x: task.x,
-              y: task.y,
-              width: task.width,
-              height: task.height,
-            },
-            files: {
-              ...(Object.fromEntries(
-                await Promise.all(
-                  task.job.assets.map(async (asset) => [
-                    asset.role,
-                    {
-                      filename: asset.asset.filename,
-                      url: await this.storageService.getDownloadUrl(
-                        asset.asset.storageKey,
-                        60 * 60,
-                        12 * 60 * 60,
-                      ),
-                    },
-                  ]),
-                ),
-              ) as Record<JobAssetType, { filename: string; url: string }>),
-              resourcePacks: task.job.resourcePacks
-                .toSorted((a, b) => a.orderIndex - b.orderIndex)
-                .map((resourcePack) => ({
-                  id: resourcePack.resourcePack.id,
-                  url: resourcePack.resourcePack.url!,
-                })),
-            },
-          } satisfies NextTaskResponse);
-        }
-      } catch (e) {
-        console.error('Getting next task failed', e);
-        res.status(500).end();
-        resolved = true;
-      }
-    };
-
-    await tryGetTask();
-    if (resolved) {
-      return;
-    }
-
-    const listener = this.jobsBus.subscribe((event) => {
-      if (
-        event instanceof JobStartedEvent ||
-        event instanceof RenderTasksAvailableEvent
-      ) {
-        void tryGetTask().then(() => {
-          if (resolved) {
-            listener.remove();
-          }
-        });
-      }
-    });
-
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        listener.remove();
-        res.status(HttpStatus.NO_CONTENT).end();
-      }
-    }, 25_000);
-
-    req.on('close', () => {
-      // client closed the connection
-      clearTimeout(timeout);
-      resolved = true;
-      listener.remove();
+        if (!task) return null;
+        return {
+          id: task.id,
+          job: {
+            id: task.job.id,
+            width: task.job.width,
+            height: task.job.height,
+            skyMode: task.job.skyMode,
+          },
+          spp: task.spp,
+          tile: {
+            x: task.x,
+            y: task.y,
+            width: task.width,
+            height: task.height,
+          },
+          files: {
+            ...(Object.fromEntries(
+              await Promise.all(
+                task.job.assets.map(async (asset) => [
+                  asset.role,
+                  {
+                    filename: asset.asset.filename,
+                    url: await this.storageService.getDownloadUrl(
+                      asset.asset.storageKey,
+                      60 * 60,
+                      12 * 60 * 60,
+                    ),
+                  },
+                ]),
+              ),
+            ) as Record<JobAssetType, { filename: string; url: string }>),
+            resourcePacks: task.job.resourcePacks
+              .toSorted((a, b) => a.orderIndex - b.orderIndex)
+              .map((resourcePack) => ({
+                id: resourcePack.resourcePack.id,
+                url: resourcePack.resourcePack.url!,
+              })),
+          },
+        } satisfies NextTaskResponse;
+      },
     });
   }
 

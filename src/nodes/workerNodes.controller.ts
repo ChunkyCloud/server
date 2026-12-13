@@ -18,6 +18,7 @@ import { NextWorkerTaskResponse } from './dto/nextWorkerTaskResponse.dto';
 import { WorkerNodeResponse } from './dto/workerNodeResponse';
 import { WorkerNode } from './entities/workerNode.entity';
 import { SchedulerService } from './scheduler.service';
+import { pollForTask } from './pollForTask';
 
 @Controller('/worker-nodes')
 export class WorkerNodesController {
@@ -59,50 +60,12 @@ export class WorkerNodesController {
     @Req() req: Request,
     @Res() res: Response,
   ): Promise<void> {
-    let resolved = false;
-
-    const tryGetTask = async () => {
-      try {
-        const task = await this.schedulerService.getNextWorkerTask(workerNode);
-        if (task) {
-          resolved = true;
-          res.status(HttpStatus.OK).json(task satisfies NextWorkerTaskResponse);
-        }
-      } catch (e) {
-        console.error('Getting next task failed', e);
-        res.status(500).end();
-        resolved = true;
-      }
-    };
-
-    await tryGetTask();
-    if (resolved) {
-      return;
-    }
-
-    const listener = this.jobsBus.subscribe((event) => {
-      if (event instanceof JobMergeStartedEvent) {
-        void tryGetTask().then(() => {
-          if (resolved) {
-            listener.remove();
-          }
-        });
-      }
-    });
-
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        listener.remove();
-        res.status(HttpStatus.NO_CONTENT).end();
-      }
-    }, 25_000);
-
-    req.on('close', () => {
-      // client closed the connection
-      clearTimeout(timeout);
-      resolved = true;
-      listener.remove();
+    await pollForTask({
+      req,
+      res,
+      bus: this.jobsBus,
+      accepts: (event) => event instanceof JobMergeStartedEvent,
+      getTask: () => this.schedulerService.getNextWorkerTask(workerNode),
     });
   }
 

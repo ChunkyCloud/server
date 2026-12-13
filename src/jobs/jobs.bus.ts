@@ -17,7 +17,6 @@ export class JobsBus {
     for (const resolve of this.subscribers) {
       resolve(data);
     }
-    this.subscribers.clear();
   }
 
   remove(resolve: Handler) {
