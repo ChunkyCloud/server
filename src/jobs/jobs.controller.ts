@@ -68,6 +68,7 @@ import { JobHistoryService } from './jobHistory.service';
 import { JobStartedEvent, JobsBus } from './jobs.bus';
 import { JobsService } from './jobs.service';
 import { JobsQueryDto } from './dto/jobsQuery.dto';
+import { TASK_PROGRESS_SQL } from './taskProgress';
 import {
   UserJobItem,
   UserJobsResponse,
@@ -150,11 +151,7 @@ export class JobsController {
           .getRepository(RenderTask)
           .createQueryBuilder('task')
           .select('task.job', 'jobId')
-          .addSelect(
-            // use floating point division to match getProgress()
-            'AVG(CASE WHEN task.status = :completedStatus THEN 1 ELSE 1e0 * task.currentSpp / task.spp END)',
-            'progress',
-          )
+          .addSelect(TASK_PROGRESS_SQL, 'progress')
           .where('task.job IN (:...jobIds)', { jobIds: progressJobIds })
           .setParameter('completedStatus', RenderTaskStatus.Completed)
           .groupBy('task.job')
@@ -239,32 +236,40 @@ export class JobsController {
         { id, visibility: RenderJobVisibility.Public },
         ...(userId === undefined ? [] : [{ id, user: { id: userId } }]),
       ],
-      relations: {
-        tasks: { assignedTo: true },
-        assets: { asset: true },
-        user: true,
-      },
+      relations: { user: true },
     });
     if (!job) {
       throw new NotFoundException();
     }
+    const stats = await this.dataSource
+      .getRepository(RenderTask)
+      .createQueryBuilder('task')
+      .leftJoin('task.assignedTo', 'node', 'task.status = :runningStatus')
+      .select(TASK_PROGRESS_SQL, 'progress')
+      .addSelect(
+        'SUM(CASE WHEN task.status = :runningStatus THEN 1 ELSE 0 END)',
+        'runningTasksCount',
+      )
+      .addSelect('SUM(node.currentSps)', 'samplesPerSecond')
+      .where('task.job = :jobId', { jobId: job.id })
+      .setParameters({
+        completedStatus: RenderTaskStatus.Completed,
+        runningStatus: RenderTaskStatus.Running,
+      })
+      .getRawOne<{
+        progress: string | number | null;
+        runningTasksCount: string | number | null;
+        samplesPerSecond: string | number | null;
+      }>();
     return {
       id: job.id,
       status: job.status,
-      progress: job.getProgress(),
-      samplesPerSecond: job.tasks.reduce(
-        (total, task) =>
-          total +
-          (task.status === RenderTaskStatus.Running
-            ? (task.assignedTo?.currentSps ?? 0)
-            : 0),
-        0,
-      ),
-      runningTasksCount: job.tasks.reduce(
-        (total, task) =>
-          total + (task.status === RenderTaskStatus.Running ? 1 : 0),
-        0,
-      ),
+      progress:
+        job.status === RenderJobStatus.Completed
+          ? 1
+          : Number(stats?.progress ?? 0),
+      samplesPerSecond: Number(stats?.samplesPerSecond ?? 0),
+      runningTasksCount: Number(stats?.runningTasksCount ?? 0),
       spp: job.spp,
       width: job.width,
       height: job.height,
@@ -592,7 +597,7 @@ export class JobsController {
   ): Promise<UrlResponse> {
     const job = await this.jobs.findOne({
       where: { id, user: { id: userId } },
-      relations: { assets: { asset: true } },
+      select: { id: true, hasEmitterGrid: true, skyMode: true },
     });
     if (!job) {
       throw new NotFoundException();
