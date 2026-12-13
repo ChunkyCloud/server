@@ -433,7 +433,17 @@ export class SchedulerService {
       return mergeResult.affected === 1 ? jobId : undefined;
     }
 
-    const hasRunningTasks = await tasks.exists({
+    await this.queueJobIfIdle(manager, jobId);
+    return undefined;
+  }
+
+  // Completion and requeue call this while holding the job lock. Only a
+  // running job can become queued; cancelled/merging/completed jobs stay put.
+  private async queueJobIfIdle(
+    manager: EntityManager,
+    jobId: number,
+  ): Promise<void> {
+    const hasRunningTasks = await manager.getRepository(RenderTask).exists({
       where: {
         job: { id: jobId },
         status: In([RenderTaskStatus.Running, RenderTaskStatus.Uploading]),
@@ -454,7 +464,6 @@ export class SchedulerService {
         });
       }
     }
-    return undefined;
   }
 
   async setRenderTaskProgress(
@@ -485,14 +494,19 @@ export class SchedulerService {
       this.dataSource.transaction('READ COMMITTED', async (manager) => {
         const tasks = await this.lockJobsAndFindTasksToRequeue(manager, where);
         let requeued = 0;
+        const requeuedJobs = new Set<number>();
         for (const task of tasks) {
-          if (await this.requeueRenderTask(manager, task, where, reason))
+          if (await this.requeueRenderTask(manager, task, where, reason)) {
             requeued++;
+            requeuedJobs.add(task.job.id);
+          }
+        }
+        for (const jobId of requeuedJobs) {
+          await this.queueJobIfIdle(manager, jobId);
         }
         return requeued;
       }),
     );
-    // TODO mark job as queued if no task is running now
     if (count > 0) this.jobsBus.publish(new RenderTasksAvailableEvent());
     return count;
   }
