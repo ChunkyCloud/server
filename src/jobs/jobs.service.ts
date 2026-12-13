@@ -28,7 +28,8 @@ export class JobsService {
   async abortJob(jobId: number): Promise<void> {
     const job = await this.jobs.findOne({
       where: { id: jobId },
-      relations: { assets: { asset: true }, user: true },
+      select: { id: true, user: { id: true } },
+      relations: { user: true },
     });
     if (!job) {
       throw new NotFoundException();

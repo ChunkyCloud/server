@@ -31,6 +31,7 @@ import { TaskPollQueryDto } from './dto/taskPollQuery.dto';
 import { RenderNode } from './entities/renderNode.entity';
 import { NodesService } from './nodes.service';
 import { SchedulerService } from './scheduler.service';
+import { StorageService } from '../storage/storage.service';
 
 @Controller('/nodes')
 export class NodesController {
@@ -40,6 +41,7 @@ export class NodesController {
     @InjectRepository(RenderTask)
     private readonly tasks: Repository<RenderTask>,
     private readonly jobsBus: JobsBus,
+    private readonly storageService: StorageService,
   ) {}
 
   @ApiOperation({
@@ -108,9 +110,10 @@ export class NodesController {
                     asset.role,
                     {
                       filename: asset.asset.filename,
-                      url: await this.schedulerService.getAssetUrl(
-                        task.job.id,
-                        asset.role,
+                      url: await this.storageService.getDownloadUrl(
+                        asset.asset.storageKey,
+                        60 * 60,
+                        12 * 60 * 60,
                       ),
                     },
                   ]),

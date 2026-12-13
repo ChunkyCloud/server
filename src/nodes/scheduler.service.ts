@@ -440,6 +440,22 @@ export class SchedulerService {
         status: RenderJobStatus.MergeRunning,
       },
       relations: { tasks: true },
+      relationLoadStrategy: 'query',
+      select: {
+        id: true,
+        width: true,
+        height: true,
+        spp: true,
+        createDump: true,
+        tasks: {
+          id: true,
+          x: true,
+          y: true,
+          width: true,
+          height: true,
+          spp: true,
+        },
+      },
     });
     if (resumed) {
       return {
