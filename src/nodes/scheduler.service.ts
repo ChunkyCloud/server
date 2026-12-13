@@ -4,10 +4,12 @@ import { Interval } from '@nestjs/schedule';
 import { InjectDataSource } from '@nestjs/typeorm';
 import {
   DataSource,
+  EntityManager,
   FindOptionsWhere,
   In,
   IsNull,
   LessThan,
+  LessThanOrEqual,
   Not,
 } from 'typeorm';
 import {
@@ -28,6 +30,16 @@ import { JobAssetType } from '../jobs/assets';
 import { StorageService } from '../storage/storage.service';
 import { RenderNode } from './entities/renderNode.entity';
 import { WorkerNode } from './entities/workerNode.entity';
+
+interface RenderTaskOptions {
+  availableRam?: number;
+  prioritizeOwner?: boolean;
+}
+
+interface RenderTaskCandidate {
+  taskId: number;
+  jobId: number;
+}
 
 export class SchedulerService {
   constructor(
@@ -98,12 +110,45 @@ export class SchedulerService {
 
   async getNextRenderTask(
     renderNode: RenderNode,
-    options: { availableRam?: number; prioritizeOwner?: boolean } = {},
+    options: RenderTaskOptions = {},
   ): Promise<RenderTask | null> {
-    const { availableRam = 0, prioritizeOwner = false } = options;
+    while (true) {
+      const assigned = await this.findAssignedRenderTask(renderNode);
+      if (assigned) {
+        if (!(await this.resumeRenderTask(assigned, renderNode))) continue;
+        return assigned;
+      }
 
-    // try to resume previously assigned task
-    const resumed = await this.dataSource.getRepository(RenderTask).findOne({
+      const candidate = await this.findNextQueuedTask(renderNode, options);
+      if (!candidate) return null;
+
+      const claimed = await this.claimRenderTask(
+        candidate,
+        renderNode,
+        options.availableRam ?? 0,
+      );
+      if (!claimed) {
+        // Another node won or the job was cancelled. Try the current queue again.
+        continue;
+      }
+      // Load the newly assigned task with its relations on the next iteration.
+    }
+  }
+
+  // Transactions that change both a job and its tasks always lock the job first,
+  // matching JobsService.abortJob. Never lock a joined job/task/node query.
+  // retryTransaction restarts the entire transaction for remaining DB conflicts;
+  // bus events and storage operations must stay outside its callback.
+  private async lockJob(manager: EntityManager, jobId: number): Promise<void> {
+    await manager.getRepository(RenderJob).findOneOrFail({
+      select: { id: true },
+      where: { id: jobId },
+      lock: { mode: 'pessimistic_write' },
+    });
+  }
+
+  private findAssignedRenderTask(renderNode: RenderNode) {
+    return this.dataSource.getRepository(RenderTask).findOne({
       where: {
         assignedTo: { id: renderNode.id },
         status: In([RenderTaskStatus.Running, RenderTaskStatus.Uploading]),
@@ -111,105 +156,175 @@ export class SchedulerService {
       relations: {
         job: { resourcePacks: { resourcePack: true }, assets: { asset: true } },
       },
-      order: { job: { resourcePacks: { orderIndex: 'asc' } } },
+      relationLoadStrategy: 'query',
     });
-    if (resumed) {
-      if (resumed.status !== RenderTaskStatus.Running) {
-        const result = await this.dataSource.transaction(async (manager) => {
-          const updated = await manager.getRepository(RenderTask).update(
-            {
-              id: resumed.id,
-              assignedTo: { id: renderNode.id },
-              status: RenderTaskStatus.Uploading,
-            },
-            { status: RenderTaskStatus.Running },
-          );
-          if (updated.affected === 1) {
-            await this.jobHistory.append(manager, {
-              jobId: resumed.job.id,
-              taskId: resumed.id,
-              node: { id: renderNode.id, type: 'renderer' },
-              type: RenderJobEventType.TaskStarted,
-              reason: { code: 'upload_resumed' },
-            });
-          }
-          return updated;
-        });
-        if (result.affected !== 1) {
-          return this.getNextRenderTask(renderNode, options);
-        }
-      }
-      const startedAt = new Date();
-      if (!resumed.job.startedAt) {
-        await this.dataSource.getRepository(RenderJob).update(
-          {
-            id: resumed.job.id,
-            startedAt: IsNull(),
-          },
-          {
-            startedAt,
-          },
-        );
-      }
-      await this.dataSource
-        .getRepository(RenderJob)
-        .update(
-          { id: resumed.job.id, status: RenderJobStatus.Queued },
-          { status: RenderJobStatus.Running },
-        );
-      return resumed;
-    }
+  }
 
-    // claim new task
-    const claimed = await this.dataSource.transaction(async (manager) => {
-      let taskQuery = manager
-        .getRepository(RenderTask)
-        .createQueryBuilder('task')
-        .innerJoinAndSelect('task.job', 'job')
-        .where('task.status = :status', { status: RenderTaskStatus.Queued })
-        .addSelect(
-          'CAST(task.tip AS DECIMAL(65, 38)) / task.workUnits',
-          'tipPerWorkUnit',
+  private async resumeRenderTask(
+    task: RenderTask,
+    renderNode: RenderNode,
+  ): Promise<boolean> {
+    return retryTransaction(() =>
+      this.dataSource.transaction(async (manager) => {
+        const job = await this.lockRunnableJob(manager, task.job.id);
+        if (!job) return false;
+
+        const tasks = manager.getRepository(RenderTask);
+        if (task.status === RenderTaskStatus.Running) {
+          // The assignment may have changed since it was loaded. The job lock
+          // serializes this check with cancellation, completion and requeue.
+          const stillAssigned = await tasks.exists({
+            where: {
+              id: task.id,
+              assignedTo: { id: renderNode.id },
+              status: RenderTaskStatus.Running,
+            },
+          });
+          if (!stillAssigned) return false;
+          await this.markJobAsRunning(manager, task.job.id);
+          return true;
+        }
+
+        const result = await tasks.update(
+          {
+            id: task.id,
+            assignedTo: { id: renderNode.id },
+            status: RenderTaskStatus.Uploading,
+          },
+          { status: RenderTaskStatus.Running },
         );
-      if (prioritizeOwner) {
-        taskQuery = taskQuery
-          .addSelect(
-            'CASE WHEN job.userId = :nodeOwnerUserId THEN 0 ELSE 1 END',
-            'nodeOwnerPriority',
-          )
-          .setParameter('nodeOwnerUserId', renderNode.user.id)
-          .orderBy('nodeOwnerPriority', 'ASC');
-      }
-      taskQuery = taskQuery
-        .addOrderBy('job.priority', 'DESC')
-        .addOrderBy('tipPerWorkUnit', 'DESC')
-        .addOrderBy('task.id', 'ASC')
-        .take(1)
-        .setLock('pessimistic_write');
-      if (availableRam >= 0) {
-        taskQuery.andWhere('job.minimumRam <= :availableRam', { availableRam });
-      }
-      const task = await taskQuery.getOne();
-      if (!task) return false;
-      await manager.update(RenderTask, task.id, {
-        status: RenderTaskStatus.Running,
-        assignedTo: { id: renderNode.id },
-        startedAt: new Date(),
-      });
-      for (const type of [
-        RenderJobEventType.TaskAssigned,
-        RenderJobEventType.TaskStarted,
-      ]) {
+        if (result.affected !== 1) return false;
+
         await this.jobHistory.append(manager, {
           jobId: task.job.id,
           taskId: task.id,
           node: { id: renderNode.id, type: 'renderer' },
-          type,
+          type: RenderJobEventType.TaskStarted,
+          reason: { code: 'upload_resumed' },
         });
-      }
-      return true;
+        await this.markJobAsRunning(manager, task.job.id);
+        return true;
+      }),
+    );
+  }
+
+  // The caller already holds the job lock. Job and task state commit together.
+  private async markJobAsRunning(
+    manager: EntityManager,
+    jobId: number,
+  ): Promise<void> {
+    const jobs = manager.getRepository(RenderJob);
+    await jobs.update(
+      { id: jobId, startedAt: IsNull() },
+      { startedAt: new Date() },
+    );
+    await jobs.update(
+      { id: jobId, status: RenderJobStatus.Queued },
+      { status: RenderJobStatus.Running },
+    );
+  }
+
+  private lockRunnableJob(
+    manager: EntityManager,
+    jobId: number,
+    availableRam = -1,
+  ) {
+    return manager.getRepository(RenderJob).findOne({
+      select: { id: true },
+      where: {
+        id: jobId,
+        status: In([RenderJobStatus.Queued, RenderJobStatus.Running]),
+        ...(availableRam >= 0
+          ? { minimumRam: LessThanOrEqual(availableRam) }
+          : {}),
+      },
+      lock: { mode: 'pessimistic_write' },
     });
-    return claimed ? this.getNextRenderTask(renderNode, options) : null;
+  }
+
+  private findNextQueuedTask(
+    renderNode: RenderNode,
+    { availableRam = 0, prioritizeOwner = false }: RenderTaskOptions,
+  ): Promise<RenderTaskCandidate | undefined> {
+    // Find a candidate without locking the queue or its joined jobs.
+    let taskQuery = this.dataSource
+      .getRepository(RenderTask)
+      .createQueryBuilder('task')
+      .innerJoin('task.job', 'job')
+      .select('task.id', 'taskId')
+      .addSelect('job.id', 'jobId')
+      .where('task.status = :status', { status: RenderTaskStatus.Queued })
+      .andWhere('job.status IN (:...jobStatuses)', {
+        jobStatuses: [RenderJobStatus.Queued, RenderJobStatus.Running],
+      })
+      .addSelect(
+        'CAST(task.tip AS DECIMAL(65, 38)) / task.workUnits',
+        'tipPerWorkUnit',
+      );
+    if (prioritizeOwner) {
+      taskQuery = taskQuery
+        .addSelect(
+          'CASE WHEN job.userId = :nodeOwnerUserId THEN 0 ELSE 1 END',
+          'nodeOwnerPriority',
+        )
+        .setParameter('nodeOwnerUserId', renderNode.user.id)
+        .orderBy('nodeOwnerPriority', 'ASC');
+    }
+    taskQuery = taskQuery
+      .addOrderBy('job.priority', 'DESC')
+      .addOrderBy('tipPerWorkUnit', 'DESC')
+      .addOrderBy('task.id', 'ASC')
+      .limit(1);
+    if (availableRam >= 0) {
+      taskQuery.andWhere('job.minimumRam <= :availableRam', { availableRam });
+    }
+    return taskQuery.getRawOne<RenderTaskCandidate>();
+  }
+
+  private claimRenderTask(
+    task: RenderTaskCandidate,
+    renderNode: RenderNode,
+    availableRam: number,
+  ): Promise<boolean> {
+    return retryTransaction(() =>
+      this.dataSource.transaction(async (manager) => {
+        // Recheck eligibility while locking the job, before touching the task.
+        const job = await this.lockRunnableJob(
+          manager,
+          task.jobId,
+          availableRam,
+        );
+        if (!job) return false;
+
+        // Only the winner may assign the candidate; a competing request loops.
+        const result = await manager.update(
+          RenderTask,
+          {
+            id: task.taskId,
+            status: RenderTaskStatus.Queued,
+          },
+          {
+            status: RenderTaskStatus.Running,
+            assignedTo: { id: renderNode.id },
+            startedAt: new Date(),
+          },
+        );
+        if (result.affected !== 1) return false;
+        for (const type of [
+          RenderJobEventType.TaskAssigned,
+          RenderJobEventType.TaskStarted,
+        ]) {
+          await this.jobHistory.append(manager, {
+            jobId: task.jobId,
+            taskId: task.taskId,
+            node: { id: renderNode.id, type: 'renderer' },
+            type,
+          });
+        }
+        await this.markJobAsRunning(manager, task.jobId);
+        return true;
+      }),
+    );
   }
 
   async markRenderTaskAsUploading(
@@ -247,13 +362,7 @@ export class SchedulerService {
         });
         const jobId = task.job.id;
 
-        // Serialize completions before locking a task or inserting history/
-        // credit rows, whose foreign keys also acquire locks on the job.
-        // This also follows the job -> task order used by job cancellation.
-        await manager.getRepository(RenderJob).findOneOrFail({
-          where: { id: jobId },
-          lock: { mode: 'pessimistic_write' },
-        });
+        await this.lockJob(manager, jobId);
 
         const tasks = manager.getRepository(RenderTask);
         const result = await tasks.update(
@@ -286,58 +395,66 @@ export class SchedulerService {
           jobId,
         });
 
-        // Mark queued/running job as merge pending if all tasks are completed
-        // Plain reads avoid the locking subqueries in UPDATE ... NOT EXISTS.
-        // READ COMMITTED sees completions committed while we waited for the
-        // job lock, rather than an earlier transaction snapshot.
-        const hasUncompletedTasks = await tasks.exists({
-          where: {
-            job: { id: jobId },
-            status: Not(RenderTaskStatus.Completed),
-          },
-        });
-        if (!hasUncompletedTasks) {
-          const mergeResult = await manager.getRepository(RenderJob).update(
-            {
-              id: jobId,
-              status: In([RenderJobStatus.Queued, RenderJobStatus.Running]),
-            },
-            { status: RenderJobStatus.MergePending },
-          );
-          return {
-            completed: true,
-            mergeJobId: mergeResult.affected === 1 ? jobId : undefined,
-          };
-        }
-
-        const hasRunningTasks = await tasks.exists({
-          where: {
-            job: { id: jobId },
-            status: In([RenderTaskStatus.Running, RenderTaskStatus.Uploading]),
-          },
-        });
-        if (!hasRunningTasks) {
-          const queuedResult = await manager
-            .getRepository(RenderJob)
-            .update(
-              { id: jobId, status: RenderJobStatus.Running },
-              { status: RenderJobStatus.Queued },
-            );
-          if (queuedResult.affected === 1) {
-            await this.jobHistory.append(manager, {
-              jobId,
-              type: RenderJobEventType.JobQueued,
-              reason: { code: 'waiting_for_tasks' },
-            });
-          }
-        }
-        return { completed: true };
+        const mergeJobId = await this.updateJobAfterTaskCompletion(
+          manager,
+          jobId,
+        );
+        return { completed: true, mergeJobId };
       }),
     );
     if (outcome.mergeJobId !== undefined) {
       this.jobsBus.publish(new JobMergeStartedEvent(outcome.mergeJobId));
     }
     return outcome.completed;
+  }
+
+  // The caller holds the job lock in a READ COMMITTED transaction, so these
+  // reads include completions committed while waiting for that lock.
+  private async updateJobAfterTaskCompletion(
+    manager: EntityManager,
+    jobId: number,
+  ): Promise<number | undefined> {
+    const tasks = manager.getRepository(RenderTask);
+    // Plain reads avoid the locking subqueries in UPDATE ... NOT EXISTS.
+    const hasUncompletedTasks = await tasks.exists({
+      where: {
+        job: { id: jobId },
+        status: Not(RenderTaskStatus.Completed),
+      },
+    });
+    if (!hasUncompletedTasks) {
+      const mergeResult = await manager.getRepository(RenderJob).update(
+        {
+          id: jobId,
+          status: In([RenderJobStatus.Queued, RenderJobStatus.Running]),
+        },
+        { status: RenderJobStatus.MergePending },
+      );
+      return mergeResult.affected === 1 ? jobId : undefined;
+    }
+
+    const hasRunningTasks = await tasks.exists({
+      where: {
+        job: { id: jobId },
+        status: In([RenderTaskStatus.Running, RenderTaskStatus.Uploading]),
+      },
+    });
+    if (!hasRunningTasks) {
+      const queuedResult = await manager
+        .getRepository(RenderJob)
+        .update(
+          { id: jobId, status: RenderJobStatus.Running },
+          { status: RenderJobStatus.Queued },
+        );
+      if (queuedResult.affected === 1) {
+        await this.jobHistory.append(manager, {
+          jobId,
+          type: RenderJobEventType.JobQueued,
+          reason: { code: 'waiting_for_tasks' },
+        });
+      }
+    }
+    return undefined;
   }
 
   async setRenderTaskProgress(
@@ -364,38 +481,89 @@ export class SchedulerService {
     where: FindOptionsWhere<RenderTask>,
     reason: { code: string },
   ): Promise<number> {
-    const count = await this.dataSource.transaction(async (manager) => {
-      const tasks = await manager.find(RenderTask, {
-        where,
-        relations: { job: true, assignedTo: true },
-        lock: { mode: 'pessimistic_write' },
-      });
-      for (const task of tasks) {
-        const event = {
-          jobId: task.job.id,
-          taskId: task.id,
-          node: task.assignedTo
-            ? { id: task.assignedTo.id, type: 'renderer' as const }
-            : undefined,
-        };
-        await manager.update(RenderTask, task.id, {
-          status: RenderTaskStatus.Queued,
-          assignedTo: null!,
-          currentSpp: 0,
-          startedAt: null!,
-          currentSppUpdatedAt: null!,
-        });
-        await this.jobHistory.append(manager, {
-          ...event,
-          type: RenderJobEventType.TaskRequeued,
-          reason,
-        });
-      }
-      return tasks.length;
-    });
+    const count = await retryTransaction(() =>
+      this.dataSource.transaction('READ COMMITTED', async (manager) => {
+        const tasks = await this.lockJobsAndFindTasksToRequeue(manager, where);
+        let requeued = 0;
+        for (const task of tasks) {
+          if (await this.requeueRenderTask(manager, task, where, reason))
+            requeued++;
+        }
+        return requeued;
+      }),
+    );
     // TODO mark job as queued if no task is running now
     if (count > 0) this.jobsBus.publish(new RenderTasksAvailableEvent());
     return count;
+  }
+
+  private async lockJobsAndFindTasksToRequeue(
+    manager: EntityManager,
+    where: FindOptionsWhere<RenderTask>,
+  ): Promise<RenderTask[]> {
+    const candidates = await manager
+      .getRepository(RenderTask)
+      .createQueryBuilder('task')
+      .select('task.jobId', 'jobId')
+      .setFindOptions({ where })
+      .distinct(true)
+      .getRawMany<{ jobId: number }>();
+    const jobIds = candidates.map(({ jobId }) => jobId).sort((a, b) => a - b);
+    if (jobIds.length === 0) return [];
+
+    // Lock jobs before any task. Never lock a task/job/node join: claim and
+    // completion must be able to acquire the same locks in the same order.
+    for (const id of jobIds) {
+      await this.lockJob(manager, id);
+    }
+    // Re-read after waiting for job locks so completed/reassigned tasks are
+    // excluded. READ COMMITTED avoids reusing the candidate read's snapshot.
+    return manager.find(RenderTask, {
+      where: { ...where, job: { id: In(jobIds) } },
+      loadRelationIds: {
+        relations: ['job', 'assignedTo'],
+        disableMixedMap: true,
+      },
+      order: { id: 'ASC' },
+    });
+  }
+
+  private async requeueRenderTask(
+    manager: EntityManager,
+    task: RenderTask,
+    where: FindOptionsWhere<RenderTask>,
+    reason: { code: string },
+  ): Promise<boolean> {
+    const event = {
+      jobId: task.job.id,
+      taskId: task.id,
+      node: task.assignedTo
+        ? { id: task.assignedTo.id, type: 'renderer' as const }
+        : undefined,
+    };
+    const result = await manager.update(
+      RenderTask,
+      {
+        id: task.id,
+        status: task.status,
+        assignedTo: task.assignedTo ? { id: task.assignedTo.id } : IsNull(),
+        ...(where.updatedAt ? { updatedAt: where.updatedAt } : {}),
+      },
+      {
+        status: RenderTaskStatus.Queued,
+        assignedTo: null!,
+        currentSpp: 0,
+        startedAt: null!,
+        currentSppUpdatedAt: null!,
+      },
+    );
+    if (result.affected !== 1) return false;
+    await this.jobHistory.append(manager, {
+      ...event,
+      type: RenderJobEventType.TaskRequeued,
+      reason,
+    });
+    return true;
   }
 
   async unassignTasksOfRenderNode(renderNode: RenderNode) {
