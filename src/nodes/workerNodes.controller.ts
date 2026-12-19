@@ -66,6 +66,7 @@ export class WorkerNodesController {
       bus: this.jobsBus,
       accepts: (event) => event instanceof JobMergeStartedEvent,
       getTask: () => this.schedulerService.getNextWorkerTask(workerNode),
+      prepareTask: (job) => this.schedulerService.prepareWorkerTask(job),
     });
   }
 

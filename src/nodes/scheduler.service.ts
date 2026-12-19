@@ -616,7 +616,7 @@ export class SchedulerService {
     );
   }
 
-  async getNextWorkerTask(workerNode: WorkerNode): Promise<WorkerTask | null> {
+  async getNextWorkerTask(workerNode: WorkerNode): Promise<RenderJob | null> {
     // try to resume previously assigned task
     const resumed = await this.dataSource.getRepository(RenderJob).findOne({
       where: {
@@ -631,32 +631,7 @@ export class SchedulerService {
         createDump: true,
       },
     });
-    if (resumed) {
-      // Avoid the query relation loader's quadratic tile-to-relation matching.
-      const tasks = await this.dataSource.getRepository(RenderTask).find({
-        where: { job: { id: resumed.id } },
-        select: {
-          id: true,
-          x: true,
-          y: true,
-          width: true,
-          height: true,
-          spp: true,
-        },
-        order: { id: 'ASC' },
-      });
-      return {
-        type: 'merge',
-        job: {
-          id: resumed.id,
-          width: resumed.width,
-          height: resumed.height,
-          spp: resumed.spp,
-        },
-        scene: { url: await this.getAssetUrl(resumed.id, JobAssetType.Scene) },
-        tiles: await this.getMergeTiles(resumed, tasks),
-      };
-    }
+    if (resumed) return resumed;
 
     // claim new task
     const result = await this.dataSource
@@ -676,6 +651,33 @@ export class SchedulerService {
     }
 
     return null;
+  }
+
+  async prepareWorkerTask(job: RenderJob): Promise<WorkerTask> {
+    // Avoid the query relation loader's quadratic tile-to-relation matching.
+    const tasks = await this.dataSource.getRepository(RenderTask).find({
+      where: { job: { id: job.id } },
+      select: {
+        id: true,
+        x: true,
+        y: true,
+        width: true,
+        height: true,
+        spp: true,
+      },
+      order: { id: 'ASC' },
+    });
+    return {
+      type: 'merge',
+      job: {
+        id: job.id,
+        width: job.width,
+        height: job.height,
+        spp: job.spp,
+      },
+      scene: { url: await this.getAssetUrl(job.id, JobAssetType.Scene) },
+      tiles: await this.getMergeTiles(job, tasks),
+    };
   }
 
   private async getMergeTiles(

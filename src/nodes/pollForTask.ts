@@ -4,18 +4,20 @@ import { JobsBus, type JobsBusEvent } from '../jobs/jobs.bus';
 
 const logger = new Logger('TaskPolling');
 
-export async function pollForTask<T>({
+export async function pollForTask<T, R = T>({
   req,
   res,
   bus,
   accepts,
   getTask,
+  prepareTask,
 }: {
   req: Request;
   res: Response;
   bus: JobsBus;
   accepts: (event: JobsBusEvent) => boolean;
   getTask: () => Promise<T | null>;
+  prepareTask?: (task: T) => Promise<R>;
 }): Promise<void> {
   let finished = false;
   let inFlight = false;
@@ -48,15 +50,23 @@ export async function pollForTask<T>({
     try {
       do {
         pending = false;
-        // Includes response preparation, such as signing asset download URLs.
         const task = await getTask();
         if (closed()) {
           finish();
           return;
         }
         if (task !== null) {
+          // Once work is found, the idle polling deadline no longer applies.
+          // Large merge responses may take longer to prepare than that deadline.
+          clearTimeout(timeout);
+          listener.remove();
+          const response = prepareTask ? await prepareTask(task) : task;
+          if (closed()) {
+            finish();
+            return;
+          }
           finish();
-          res.status(HttpStatus.OK).json(task);
+          res.status(HttpStatus.OK).json(response);
           return;
         }
       } while (pending);
