@@ -1,3 +1,5 @@
+import { setImmediate } from 'node:timers/promises';
+import PQueue from 'p-queue';
 import { RenderJobAsset } from '../jobs/entities/jobAsset.entity';
 import { ConflictException } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
@@ -621,15 +623,19 @@ export class SchedulerService {
         assignedTo: { id: workerNode.id },
         status: RenderJobStatus.MergeRunning,
       },
-      relations: { tasks: true },
-      relationLoadStrategy: 'query',
       select: {
         id: true,
         width: true,
         height: true,
         spp: true,
         createDump: true,
-        tasks: {
+      },
+    });
+    if (resumed) {
+      // Avoid the query relation loader's quadratic tile-to-relation matching.
+      const tasks = await this.dataSource.getRepository(RenderTask).find({
+        where: { job: { id: resumed.id } },
+        select: {
           id: true,
           x: true,
           y: true,
@@ -637,9 +643,8 @@ export class SchedulerService {
           height: true,
           spp: true,
         },
-      },
-    });
-    if (resumed) {
+        order: { id: 'ASC' },
+      });
       return {
         type: 'merge',
         job: {
@@ -649,31 +654,7 @@ export class SchedulerService {
           spp: resumed.spp,
         },
         scene: { url: await this.getAssetUrl(resumed.id, JobAssetType.Scene) },
-        tiles: await Promise.all(
-          resumed.tasks.map(async (task) => ({
-            x: task.x,
-            y: task.y,
-            width: task.width,
-            height: task.height,
-            spp: task.spp,
-            image: {
-              url: await this.storageService.getDownloadUrl(
-                `jobs/${resumed.id}/results/${task.id}/tile.png`,
-                60 * 60, // 1 hour
-                4 * 60 * 60, // 4 hours
-              ),
-            },
-            dump: resumed.createDump
-              ? {
-                  url: await this.storageService.getDownloadUrl(
-                    `jobs/${resumed.id}/results/${task.id}/tile.dump`,
-                    60 * 60, // 1 hour
-                    4 * 60 * 60, // 4 hours
-                  ),
-                }
-              : undefined,
-          })),
-        ),
+        tiles: await this.getMergeTiles(resumed, tasks),
       };
     }
 
@@ -695,6 +676,53 @@ export class SchedulerService {
     }
 
     return null;
+  }
+
+  private async getMergeTiles(
+    job: RenderJob,
+    tasks: RenderTask[],
+  ): Promise<WorkerTask['tiles']> {
+    const queue = new PQueue({ concurrency: 32 });
+    // Keep URL signing bounded while preserving the original tile order.
+    try {
+      return await queue.addAll(
+        tasks.map((task) => async () => {
+          try {
+            // Signing/cache hits can complete entirely in microtasks. Yield to
+            // socket I/O and timers so large jobs cannot starve the server.
+            await setImmediate();
+            return {
+              x: task.x,
+              y: task.y,
+              width: task.width,
+              height: task.height,
+              spp: task.spp,
+              image: {
+                url: await this.storageService.getDownloadUrl(
+                  `jobs/${job.id}/results/${task.id}/tile.png`,
+                  60 * 60, // 1 hour
+                  4 * 60 * 60, // 4 hours
+                ),
+              },
+              dump: job.createDump
+                ? {
+                    url: await this.storageService.getDownloadUrl(
+                      `jobs/${job.id}/results/${task.id}/tile.dump`,
+                      60 * 60, // 1 hour
+                      4 * 60 * 60, // 4 hours
+                    ),
+                  }
+                : undefined,
+            };
+          } catch (error) {
+            queue.pause();
+            throw error;
+          }
+        }),
+      );
+    } finally {
+      queue.clear();
+    }
   }
 
   async checkIfMergeWorkerTaskActive(
